@@ -1,0 +1,143 @@
+# Build and test golang.org/x/text on the ali-security fork.
+# Upstream (go.googlesource.com/text) has no GitHub Actions CI; it is tested by
+# the Go project's LUCI builders, which run `go build ./...` and `go test ./...`
+# at the module root. This workflow reproduces that, and packs the module zip
+# with golang.org/x/mod/zip.CreateFromDir (the proxy's own inclusion rules).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # go.mod declares `go 1.23.0`; v0.23.0 was released on Go 1.23.
+          go-version: "1.23"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Copy the tree and drop this workflow so it never enters the module zip.
+          MODSRC="$RUNNER_TEMP/modsrc"
+          rm -rf "$MODSRC" && cp -a "$GITHUB_WORKSPACE" "$MODSRC"
+          # Upstream ships no .github directory, so the whole directory goes.
+          rm -rf "$MODSRC/.github"
+          HELPER="$RUNNER_TEMP/createmod"
+          mkdir -p "$HELPER" "$RUNNER_TEMP/build_output"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: createmod <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$HELPER"
+          go mod init example.com/createmod
+          go get golang.org/x/mod@v0.17.0
+          go run . golang.org/x/text v0.23.0 "$MODSRC" "$RUNNER_TEMP/build_output/v0.23.0.zip"
+          unzip -l "$RUNNER_TEMP/build_output/v0.23.0.zip" | tail -1
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      - name: Test
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -eo pipefail
+          # Upstream gates its Unicode/CLDR conformance and table tests behind a
+          # -long flag (they download the pinned data from unicode.org). The flag
+          # exists only in packages whose tests import internal/testtext or
+          # declare their own (collate); go test rejects it elsewhere, so the
+          # suite runs as two invocations that together cover ./...
+          LONG_PKGS=$(go list -f '{{.ImportPath}} {{.Dir}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... | while read -r pkg dir imports; do
+            if echo " $imports " | grep -q ' golang.org/x/text/internal/testtext ' || grep -qs 'flag.Bool("long"' "$dir"/*_test.go; then echo "$pkg"; fi
+          done)
+          OTHER_PKGS=$(go list ./... | grep -vxF -f <(printf '%s\n' $LONG_PKGS))
+          LOG="$RUNNER_TEMP/test.log"
+          RUN_ARGS=()
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS=(-run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$")
+          fi
+          go test -v "${RUN_ARGS[@]}" $OTHER_PKGS 2>&1 | tee "$LOG"
+          go test -v "${RUN_ARGS[@]}" $LONG_PKGS -long 2>&1 | tee -a "$LOG"
+          if [ -n "$TEST_FILTER" ]; then
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$LOG" || { echo "selected test $t did not run"; exit 1; }
+            done
+          fi
+          echo "===== SKIPPED TESTS (name: reason) ====="
+          awk '
+            /^ *=== (RUN|CONT|NAME) / {cur=$3}
+            /^ +[A-Za-z0-9_]+\.go:[0-9]+: / && cur != "" {r=$0; sub(/^ +/, "", r); reason[cur]=r}
+            /^ *--- SKIP: / {
+              n=$3
+              if (n in reason) {
+                print n ": " reason[n]
+              } else if (n ~ /^TestSelect\//) {
+                print n ": feature/plural chkError calls t.SkipNow() once the expected error was returned (error-path case finished)"
+              } else {
+                print n ": t.SkipNow() without message"
+              }
+            }
+          ' "$LOG"
+          echo "Notes on upstream skips:"
+          echo "- language/display TestLinking: upstream getSize skips when testtext.CodeSize cannot build its sample; CodeSize runs go build in a temp dir without a go.mod, which module-mode Go always rejects, so upstream never executes this binary-size check in module mode"
+          echo "- TestCountMallocs and TestStringMallocs: upstream skips them itself (GOMAXPROCS>1; alloc count above the TODO target)"
+          echo "- TestCollation: disabled upstream (must first update to new file format); currency TestLinking: disabled upstream for golang.org/issue/17538"
+          echo "===== PACKAGE RESULTS ====="
+          awk '/^ok[ \t]/{ok++} /^FAIL[ \t]/{fl++} /^\?[ \t]/{nt++} END{printf "packages ok: %d, failed: %d, without test files: %d\n", ok, fl, nt}' "$LOG"
+          awk '/^ *--- PASS/{p++} /^ *--- FAIL/{f++} /^ *--- SKIP/{k++} END{printf "TEST SUMMARY: %d passed, %d failed, %d skipped (top-level tests and subtests)\n", p, f, k}' "$LOG"
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/build_output/v0.23.0.zip
+          if-no-files-found: error
