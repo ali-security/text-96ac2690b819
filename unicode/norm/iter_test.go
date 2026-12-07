@@ -38,6 +38,38 @@ func TestIterNext(t *testing.T) {
 	})
 }
 
+// TestIterInvalidUTF8 checks that Iter makes progress past an illegal rune
+// followed by a non-starter instead of returning empty segments forever.
+func TestIterInvalidUTF8(t *testing.T) {
+	for _, s := range []string{
+		"\xf3\xcc\x80",
+		"a\xf3\xcc\x80",
+		"\xf3\xcc\x80b",
+		"\xff\xcc\x80\xcc\x81",
+	} {
+		for f := NFC; f <= NFKD; f++ {
+			for _, useString := range []bool{true, false} {
+				var it Iter
+				if useString {
+					it.InitString(f, s)
+				} else {
+					it.Init(f, []byte(s))
+				}
+				var got []byte
+				for n := 0; !it.Done(); n++ {
+					if n > 4*len(s) {
+						t.Fatalf("%s: %+q: Iter not done after %d calls to Next", fstr[f], s, n)
+					}
+					got = append(got, it.Next()...)
+				}
+				if want := f.String(s); string(got) != want {
+					t.Errorf("%s: %+q: got %+q; want %+q", fstr[f], s, got, want)
+				}
+			}
+		}
+	}
+}
+
 type SegmentTest struct {
 	in  string
 	out []string
